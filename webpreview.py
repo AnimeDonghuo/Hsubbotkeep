@@ -101,6 +101,9 @@ PAGE = r"""<!DOCTYPE html>
   #cancel{background:#3a3a3a;color:#ddd}
   button:disabled{opacity:.5;cursor:default}
   .hint{color:#888;font-size:12px;text-align:center;margin-top:8px}
+  #verr{display:none;background:#3a2408;color:#ffd9a0;border:1px solid #7a5410;border-radius:8px;
+        padding:10px;margin-top:10px;font-size:13px;text-align:center}
+  .dl{display:block;text-align:center;margin-top:10px;color:#8fd0ff;font-size:13px}
 </style></head><body>
 <div class="wrap">
   <h2>🎬 Subtitle Preview</h2>
@@ -109,6 +112,9 @@ PAGE = r"""<!DOCTYPE html>
     <video id="vid" controls playsinline preload="auto" src="/stream/__TOKEN__"></video>
     <div id="sub"></div>
   </div>
+  <div id="verr">⚠️ Your browser couldn't play this video format inline.
+    Use the download link below to view it, or press OK anyway — the burn uses your original file and is not affected.</div>
+  <a class="dl" href="/stream/__TOKEN__" download>⬇ Download preview video</a>
   <div class="ctrl">
     <div class="row"><label>⬆⬇ Position (from bottom)</label>
       <input type="range" id="margin" min="0" max="45" step="0.5" value="__MARGIN__">
@@ -156,6 +162,7 @@ function render(){
   const txt = c ? c.text : '';
   if(sub.textContent !== txt) sub.textContent = txt;
 }
+vid.addEventListener('error', ()=>{ document.getElementById('verr').style.display='block'; });
 vid.addEventListener('timeupdate', render);
 vid.addEventListener('loadedmetadata', ()=>{ apply(); render(); });
 window.addEventListener('resize', apply);
@@ -240,8 +247,10 @@ def create_app(manager: PreviewManager) -> web.Application:
 
 
 async def start_server(manager: PreviewManager, host: str, port: int) -> web.AppRunner:
-    runner = web.AppRunner(create_app(manager), reuse_address=True)
+    # NOTE: do NOT pass reuse_address to AppRunner — newer aiohttp rejects it
+    # and logs "Failed to create request handler with custom kwargs" per request.
+    runner = web.AppRunner(create_app(manager))
     await runner.setup()
-    site = web.TCPSite(runner, host, port, reuse_address=True)
+    site = web.TCPSite(runner, host, port)
     await site.start()
     return runner

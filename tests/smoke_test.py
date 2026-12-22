@@ -139,6 +139,74 @@ async def main():
     subprocess.run([exe, "-y", "-v", "error", "-ss", "1", "-i", str(vid), "-frames:v", "1", str(f1)], check=True)
     subprocess.run([exe, "-y", "-v", "error", "-ss", "1", "-i", str(out), "-frames:v", "1", str(f2)], check=True)
     assert f1.stat().st_size != f2.stat().st_size
+
+    # ---- output filename sanitizer (extension never needed from user)
+    import store as store_mod
+    assert store_mod.sanitize_out_name("My Movie.mp4") == ("My_Movie", True)
+    assert store_mod.sanitize_out_name("My Movie") == ("My_Movie", False)
+    assert store_mod.sanitize_out_name("") == ("output", False)
+    assert store_mod.sanitize_out_name(" .mp4 ") == ("output", True)
+    bad, _ = store_mod.sanitize_out_name("a/b:c*.mkv")
+    assert "/" not in bad and ":" not in bad and "*" not in bad, bad
+    print("filename sanitizer OK")
+
+    # ---- preview copy: MKV (browser-unfriendly) gets remuxed to MP4 fast
+    mkv = tmp / "in.mkv"
+    subprocess.run([exe, "-y", "-v", "error", "-i", str(vid), "-c", "copy", str(mkv)], check=True)
+    mkv_info = media.probe(mkv)
+    assert media.needs_preview_copy(mkv, mkv_info) is True
+    assert media.needs_preview_copy(vid, info) is False   # mp4 h264+aac: stream original
+    prev = media.make_preview_copy(mkv, mkv_info, tmp)
+    assert prev.suffix == ".mp4" and prev.exists()
+    prev_info = media.probe(prev)
+    assert prev_info.video_codec == "h264" and prev_info.height == 720
+    print("preview remux OK")
+
+    # ---- thumbnail + title metadata
+    thumb = media.make_thumbnail(out, tmp)
+    assert thumb is not None and thumb.exists() and thumb.stat().st_size > 0
+    r = subprocess.run([exe, "-i", str(out)], capture_output=True, text=True)
+    print("thumbnail OK")
+
+    # ---- size & position sliders really move/resize the burned text
+    async def _px_case(label, font_pct, margin_pct):
+        d = tmp / f"px_{label}"
+        d.mkdir()
+        vin = d / "in.mp4"
+        subprocess.run([exe, "-y", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=black:size=640x360:rate=25:duration=2",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", str(vin)], check=True)
+        s = d / "s.srt"
+        s.write_text("1\n00:00:00,200 --> 00:00:01,800\nHello subtitle world\n")
+        i2 = media.probe(vin)
+        p2 = media.decide(i2, "auto")
+        styled2 = media.prepare_ass(s, d, p2, font_pct, margin_pct, "DejaVu Sans")
+        o2 = await media.burn(vin, styled2, d / "out.mp4", p2, i2, threads=1, title="My Movie")
+        fr = subprocess.run([exe, "-v", "error", "-ss", "1", "-i", str(o2),
+                             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                            capture_output=True, check=True).stdout
+        W, H = p2.width, p2.height
+        bright = 0
+        weighted = 0.0
+        for y in range(H):
+            row = fr[y * W:(y + 1) * W]
+            c = sum(1 for b in row if b > 180)
+            bright += c
+            weighted += c * y
+        centroid = weighted / bright if bright else -1
+        return bright, centroid, o2
+
+    low_pos = await _px_case("low", 6.0, 6.0)     # near bottom
+    high_pos = await _px_case("high", 6.0, 40.0) # much higher up
+    big_font = await _px_case("big", 11.0, 6.0)  # same spot, bigger text
+    print(f"pixels: low(bright={low_pos[0]}, y={low_pos[1]:.0f}) high(bright={high_pos[0]}, y={high_pos[1]:.0f}) big(bright={big_font[0]}, y={big_font[1]:.0f})")
+    assert low_pos[0] > 50 and high_pos[0] > 50, "subtitle not burned?"
+    assert high_pos[1] < low_pos[1] - 40, "position slider did NOT move text up"
+    assert big_font[0] > low_pos[0] * 1.8, "size slider did NOT enlarge text"
+    r = subprocess.run([exe, "-i", str(high_pos[2])], capture_output=True, text=True)
+    assert "title" in r.stderr.lower() and "my movie" in r.stderr.lower(), r.stderr[-500:]
+    print("size/position pixel test OK (title metadata OK)")
+
     print("ALL SMOKE TESTS PASSED ✔")
 
 

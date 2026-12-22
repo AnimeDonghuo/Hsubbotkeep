@@ -14,7 +14,34 @@ DEFAULTS = {
     "font_pct": 5.0,          # default subtitle size, % of video height
     "margin_pct": 6.0,        # default distance from bottom, % of video height
     "font": "DejaVu Sans",    # used for SRT/VTT (ASS keeps its own font)
+    "out_name": "output",     # output filename WITHOUT extension (.mp4 added automatically)
 }
+
+_KNOWN_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".mpg", ".mpeg")
+
+
+def sanitize_out_name(raw: str) -> tuple[str, bool]:
+    """Clean a user-supplied output filename.
+
+    Returns (name_without_extension, had_extension). The extension is never
+    needed from the user — we always append `.mp4` ourselves — so if they
+    typed one, we strip it and report that so the bot can tell them.
+    """
+    import re as _re
+    name = (raw or "").strip().strip("`\"'")
+    had_ext = False
+    low = name.lower()
+    for ext in _KNOWN_EXTS:
+        if low.endswith(ext):
+            name = name[: -len(ext)]
+            had_ext = True
+            break
+    for ch in '< >:"/\\|?*'.replace(" ", ""):
+        name = name.replace(ch, "_")
+    name = _re.sub(r"[\x00-\x1f]", "_", name)
+    name = _re.sub(r"\s+", "_", name).strip("._- ")
+    name = name[:60].strip("._- ") or "output"
+    return name, had_ext
 
 _lock = threading.Lock()
 _cache: dict[int, dict] | None = None

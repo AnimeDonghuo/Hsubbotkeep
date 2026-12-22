@@ -94,6 +94,18 @@ class Progress:
             await self.pct(current / total * 100)
 
 
+async def elapsed_ticker(prog: "Progress", label: str, interval: float = 10.0) -> None:
+    """Keep the status message alive (with elapsed time) during long
+    synchronous steps like preview preparation."""
+    start = time.monotonic()
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            await prog.show(f"{label} ({fmt_dur(time.monotonic() - start)} elapsed)", force=True)
+    except asyncio.CancelledError:
+        pass
+
+
 async def notify_turn() -> None:
     """Tell the next queued user their turn is near."""
     if queue and job_lock.locked():
@@ -124,6 +136,7 @@ def settings_keyboard(s: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton(f"{s['margin_pct']:.1f}%", callback_data="noop"),
          InlineKeyboardButton("Position +", callback_data="set_m:+")],
         row("🔤 Font (SRT/VTT)", FONTS, s["font"], "set_f"),
+        [InlineKeyboardButton(f"📁 Output name: {s.get('out_name', 'output')}.mp4", callback_data="outname_info")],
     ])
 
 
@@ -134,7 +147,9 @@ def settings_text(s: dict) -> str:
             f"⚡ Encoder preset: <b>{s['preset']}</b> (faster = bigger file)\n"
             f"🔠 Default font size: <b>{s['font_pct']:.2f}%</b> of video height\n"
             f"⬆⬇ Default position: <b>{s['margin_pct']:.1f}%</b> from bottom\n"
-            f"🔤 Font for SRT/VTT: <b>{s['font']}</b> (ASS files always keep their own font)\n\n"
+            f"🔤 Font for SRT/VTT: <b>{s['font']}</b> (ASS files always keep their own font)\n"
+            f"📁 Output filename: <b>{s.get('out_name', 'output')}.mp4</b> — change it with "
+            "<code>/name My Video</code> (extension is not needed, <code>.mp4</code> is added automatically).\n\n"
             "You can fine-tune size/position again on the preview page for every video.")
 
 
@@ -144,7 +159,8 @@ HELP = ("🎬 <b>Hardsub Bot</b>\n\n"
         "3️⃣ Open the preview link — drag the position &amp; font-size sliders until it looks right\n"
         "4️⃣ Press <b>✅ OK</b> — link expires, encoding starts here with live progress bars\n\n"
         "Commands:\n"
-        "/settings — quality, speed, default font size/position\n"
+        "/settings — quality, speed, default font size/position, output filename\n"
+        "/name &lt;name&gt; — set output filename (extension not needed, .mp4 added auto) · /name default resets\n"
         "/status — queue position\n"
         "/cancel — cancel your current job\n"
         "/ping — is the bot alive?\n\n"
@@ -224,9 +240,20 @@ async def job_flow(job: Job) -> None:
     # ---- 4. preview page
     vtt_path = job.workdir / "preview.vtt"
     await asyncio.to_thread(media.convert_to_vtt, job.sub_path, vtt_path)
+    # Browsers can't play MKV/HEVC/AC3 etc. — prepare a browser-ready copy
+    # (fast remux for H.264, quick transcode otherwise) so the preview loads.
+    preview_video = job.video_path
+    if media.needs_preview_copy(job.video_path, job.info):
+        await prog.show("⏳ Your video format can't play in a browser — preparing a preview copy…", force=True)
+        ticker = asyncio.create_task(elapsed_ticker(prog, "⏳ Preparing preview copy"))
+        try:
+            preview_video = await asyncio.to_thread(
+                media.make_preview_copy, job.video_path, job.info, job.workdir, 2)
+        finally:
+            ticker.cancel()
     info_text = (f"{job.info.resolution_str} · {fmt_size(job.info.size_bytes)} · {fmt_dur(job.info.duration)}\n"
                  f"→ output {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {job.plan.note}")
-    token, sess = preview.register(uid, job.video_path, vtt_path, info_text,
+    token, sess = preview.register(uid, preview_video, vtt_path, info_text,
                                    user_settings["font_pct"], user_settings["margin_pct"])
     link = f"{cfg.preview_base}/preview/{token}"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎬 Open preview — adjust subtitle", url=link)]])
@@ -255,7 +282,8 @@ async def job_flow(job: Job) -> None:
     ass_path = await asyncio.to_thread(
         media.prepare_ass, job.sub_path, job.workdir, job.plan,
         font_pct, margin_pct, user_settings["font"])
-    out_path = job.workdir / "output.mp4"
+    out_name = store.sanitize_out_name(user_settings.get("out_name", "output"))[0]
+    out_path = job.workdir / f"{out_name}.mp4"
     enc_prog = Progress(chat, st.id, "🔥 Hardsubbing")
 
     async def on_enc(pct: float) -> None:
@@ -263,19 +291,32 @@ async def job_flow(job: Job) -> None:
 
     await media.burn(job.video_path, ass_path, out_path, job.plan, job.info,
                      on_progress=on_enc, threads=cfg.ffmpeg_threads,
-                     timeout_sec=cfg.encode_timeout_sec)
+                     timeout_sec=cfg.encode_timeout_sec, title=out_name)
     out_size = out_path.stat().st_size
 
-    # ---- 6. upload
+    # ---- 6. metadata (duration / size / thumbnail) + upload
+    try:
+        out_info = await asyncio.to_thread(media.probe, out_path)
+    except Exception:
+        out_info = None
+    out_duration = int(round(out_info.duration)) if out_info and out_info.duration else int(round(job.info.duration))
+    out_w = out_info.width if out_info else job.plan.width
+    out_h = out_info.height if out_info else job.plan.height
+    thumb = await asyncio.to_thread(media.make_thumbnail, out_path, job.workdir)
+
     await prog.show("📤 Uploading result…\n" + bar(0), force=True)
     up_prog = Progress(chat, st.id, "📤 Uploading")
     caption = (f"✅ Done! Hardsubbed with your preview settings "
                f"(size {font_pct:.2f}%, position {margin_pct:.1f}% from bottom).\n"
-               f"🎞 {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {fmt_size(out_size)}\n"
+               f"🎞 {out_w}x{out_h} · CRF {job.plan.crf} · {fmt_size(out_size)} · ⏱ {fmt_dur(out_duration)}\n"
                f"⏱ Took {fmt_dur(time.monotonic() - started)}")
+    send_kwargs = dict(caption=caption, width=out_w, height=out_h, duration=out_duration,
+                       file_name=f"{out_name}.mp4", supports_streaming=True)
+    if thumb:
+        send_kwargs["thumb"] = str(thumb)
     try:
-        await app.send_video(chat, video=str(out_path), caption=caption,
-                             progress=up_prog.transfer, progress_args=())
+        await app.send_video(chat, video=str(out_path),
+                             progress=up_prog.transfer, progress_args=(), **send_kwargs)
     except Exception:
         await app.send_document(chat, document=str(out_path), caption=caption,
                                 progress=up_prog.transfer, progress_args=())
@@ -322,6 +363,31 @@ async def on_ping(_client, msg):
 async def on_settings(_client, msg):
     s = store.get_settings(msg.from_user.id)
     await msg.reply(settings_text(s), reply_markup=settings_keyboard(s))
+
+
+async def on_name(_client, msg):
+    uid = msg.from_user.id
+    parts = (msg.text or "").strip().split(None, 1)
+    raw = parts[1] if len(parts) > 1 else ""
+    if not raw:
+        cur = store.get_settings(uid).get("out_name", "output")
+        await msg.reply(f"📁 Current output filename: <b>{cur}.mp4</b>\n"
+                        "Change it: <code>/name My Video</code> — extension is not needed, "
+                        "I'll add <code>.mp4</code> automatically.\n"
+                        "<code>/name default</code> resets to <code>output.mp4</code>.")
+        return
+    if raw.strip().lower() in ("default", "reset"):
+        store.set_setting(uid, "out_name", "output")
+        await msg.reply("✅ Output filename reset to <b>output.mp4</b>.")
+        return
+    name, had_ext = store.sanitize_out_name(raw)
+    store.set_setting(uid, "out_name", name)
+    if had_ext:
+        await msg.reply(f"✂️ Extension isn't needed — I removed it and will add <code>.mp4</code> myself.\n"
+                        f"✅ Saved! Output files will be named <b>{name}.mp4</b>.")
+    else:
+        await msg.reply(f"✅ Saved! Output files will be named <b>{name}.mp4</b> "
+                        "(extension added automatically).")
 
 
 async def on_status(_client, msg):
@@ -443,6 +509,14 @@ async def on_settings_cb(_client, cb):
     uid = cb.from_user.id
     data = cb.data or ""
     s = store.get_settings(uid)
+    if data == "outname_info":
+        cur = s.get("out_name", "output")
+        try:
+            await cb.answer(f"Current: {cur}.mp4\nType /name <new name> to change it — "
+                            "extension isn't needed, .mp4 is added automatically.", show_alert=True)
+        except Exception:
+            pass
+        return
     try:
         if data == "open_settings" or data.startswith("set_"):
             if data == "set_font:-":
@@ -505,6 +579,7 @@ async def main() -> None:
     app.add_handler(MessageHandler(on_start, priv & filters.command("start")))
     app.add_handler(MessageHandler(on_ping, priv & filters.command("ping")))
     app.add_handler(MessageHandler(on_settings, priv & filters.command(["settings", "setting"])))
+    app.add_handler(MessageHandler(on_name, priv & filters.command(["name", "setname", "filename"])))
     app.add_handler(MessageHandler(on_status, priv & filters.command(["status", "queue"])))
     app.add_handler(MessageHandler(on_cancel, priv & filters.command("cancel")))
     app.add_handler(MessageHandler(on_restart, priv & filters.command("restart")))

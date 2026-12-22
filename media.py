@@ -342,6 +342,94 @@ def prepare_ass(sub_path: Path, workdir: Path, plan: EncodePlan,
     return styled
 
 
+# ---------------------------------------------------------------- preview copy
+_BROWSER_AUDIO = {"", "aac", "mp3", "opus", "vorbis"}
+
+
+def needs_preview_copy(src: Path, info: VideoInfo) -> bool:
+    """True if the browser <video> can't reliably play this file (MKV,
+    HEVC, AC3 audio, AVI...) and a browser-ready copy must be prepared."""
+    ext = Path(src).suffix.lower()
+    v = (info.video_codec or "").lower()
+    a = (info.audio_codec or "").lower()
+    if a not in _BROWSER_AUDIO:
+        return True
+    if v == "h264" and ext in (".mp4", ".mov", ".m4v"):
+        return False
+    if v in ("vp8", "vp9") and ext == ".webm":
+        return False
+    if v == "av1" and ext in (".mp4", ".webm"):
+        return False
+    return True
+
+
+def make_preview_copy(src: Path, info: VideoInfo, workdir: Path, threads: int = 2) -> Path:
+    """Return a browser-playable MP4 for the preview page.
+
+    Fast path: remux without re-encoding when the video is already H.264.
+    Slow path: quick ultrafast transcode capped at 720p (only then).
+    Returns the original file unchanged when it is already browser-ready.
+    """
+    src = Path(src)
+    if not needs_preview_copy(src, info):
+        return src
+    exe = resolve_ffmpeg()
+    dest = Path(workdir) / "preview.mp4"
+    v = (info.video_codec or "").lower()
+    a = (info.audio_codec or "").lower()
+
+    def _run(cmd) -> bool:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            return r.returncode == 0 and dest.exists() and dest.stat().st_size > 0
+        except Exception:
+            return False
+
+    # Fast remux: keep H.264 video as-is; copy AAC/MP3 audio, else re-encode audio.
+    if v == "h264":
+        cmd = [exe, "-y", "-v", "error", "-i", str(src)]
+        if a in ("aac", "mp3"):
+            cmd += ["-c", "copy"]
+        elif not a:
+            cmd += ["-c:v", "copy", "-an"]
+        else:
+            cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k"]
+        cmd += ["-movflags", "+faststart", str(dest)]
+        if _run(cmd):
+            return dest
+        dest.unlink(missing_ok=True)
+
+    # Transcode (HEVC etc.): ultrafast, capped 720p, crf 30 — preview only.
+    th = min(720, info.height)
+    tw = max(2, int(round(info.width * th / max(1, info.height) / 2) * 2)) if th < info.height else info.width - (info.width % 2)
+    cmd = [exe, "-y", "-v", "error", "-i", str(src),
+           "-vf", f"scale={tw}:{th}:flags=lanczos",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+           "-pix_fmt", "yuv420p", "-threads", str(max(1, threads))]
+    cmd += ["-an"] if not a else ["-c:a", "aac", "-b:a", "96k"]
+    cmd += ["-movflags", "+faststart", str(dest)]
+    if _run(cmd):
+        return dest
+    raise RuntimeError("Could not prepare a browser preview copy of this video.")
+
+
+def make_thumbnail(video: Path, workdir: Path) -> Path | None:
+    """Extract a JPEG thumbnail (frame near the start) for send_video."""
+    try:
+        info = probe(video)
+        at = info.duration * 0.1 if info.duration > 2 else max(0.0, info.duration / 2)
+        dest = Path(workdir) / "thumb.jpg"
+        exe = resolve_ffmpeg()
+        r = subprocess.run([exe, "-y", "-v", "error", "-ss", f"{at:.2f}", "-i", str(video),
+                            "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "3", str(dest)],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+            return dest
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------- burn-in
 def _parse_time(s: str) -> float:
     try:
@@ -353,7 +441,8 @@ def _parse_time(s: str) -> float:
 
 async def burn(video_path: Path, ass_path: Path, out_path: Path,
                plan: EncodePlan, info: VideoInfo,
-               on_progress=None, threads: int = 1, timeout_sec: int = 7200) -> Path:
+               on_progress=None, threads: int = 1, timeout_sec: int = 7200,
+               title: str | None = None) -> Path:
     """Hardsub: scale (if planned) + burn ASS + libx264 encode.
 
     on_progress(pct_float_0_100) is awaited/called as encoding advances.
@@ -382,6 +471,10 @@ async def burn(video_path: Path, ass_path: Path, out_path: Path,
         cmd += ["-c:a", "copy"]
     else:
         cmd += ["-c:a", "aac", "-b:a", "160k"]
+    # Clean metadata: drop whatever came with the source, set a correct title.
+    cmd += ["-map_metadata", "-1"]
+    if title:
+        cmd += ["-metadata", f"title={title}"]
     cmd += ["-movflags", "+faststart", oout]
 
     proc = await asyncio.create_subprocess_exec(

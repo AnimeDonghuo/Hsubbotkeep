@@ -17,6 +17,11 @@ fast, bypassing the 50 MB official Bot API limit.
 4. Press **✅ OK** → the link **expires instantly** and encoding starts in
    Telegram with live progress bars: 📥 download → 🔥 hardsub → 📤 upload.
 
+If your video is MKV/HEVC/AC3 (browsers can't play it), the bot first makes a quick
+browser-ready preview copy (fast remux for H.264, otherwise a fast 720p transcode) —
+the actual burn always uses your original file. Output videos are sent with a real
+thumbnail, correct duration/resolution metadata, and your `/name` filename.
+
 **Auto quality:** the bot probes every video (resolution, codec, bitrate,
 duration) and picks the best output without damaging quality — never upscales,
 1080p→720p in auto mode (crisp, ~2.5× faster, much smaller), CRF matched to the
@@ -33,6 +38,7 @@ when it's their turn.
 |---|---|
 | `/start`, `/help` | Instructions |
 | `/settings` (alias `/setting`) | Per-user quality (auto/high/fast), encoder preset, default font size, default position, SRT font — saved across restarts |
+| `/name <text>` | Set output filename (extension not needed — `.mp4` added automatically; `/name default` resets) |
 | `/status` (alias `/queue`) | Your queue position / bot status |
 | `/cancel` | Cancel your job or queue spot |
 | `/ping` | Liveness + ffmpeg check |
