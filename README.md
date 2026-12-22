@@ -52,6 +52,9 @@ when it's their turn.
      (e.g. `https://your-app.botkeep...`). Required so preview links open from
      your phone. If it logs `BASE_URL is not set`, links will use localhost.
    - `PORT` — leave default `8080`, unless your Botkeep app shows a specific port.
+   - **Alternative:** if the panel env section is confusing, create a `.env` file
+     next to `bot.py` (copy `.env.example` → `.env`, fill real values) — the bot
+     now loads it as a fallback. Never commit `.env` to GitHub (it's gitignored).
 5. Start the app, open your bot, send `/start`, then a video.
 
 ### No Docker / ffmpeg
