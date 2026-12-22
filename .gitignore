@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+work/
+data/settings.json
+*.session
+downloads/

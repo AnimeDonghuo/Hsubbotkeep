@@ -1,0 +1,5 @@
+cbgram==3.1.9
+cbcrypto==0.6.1
+aiohttp>=3.9,<4
+imageio-ffmpeg>=0.5
+static-ffmpeg>=2.4
