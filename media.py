@@ -346,6 +346,50 @@ def patch_ass(text: str, out_w: int, out_h: int, font_px: int, margin_px: int,
     return "\n".join(out) + "\n"
 
 
+def ass_style_defaults(text: str) -> tuple[float, float] | None:
+    """(font_pct, margin_pct) authored in an ASS file's main style, as % of
+    PlayResY. Used to initialise the preview sliders for ASS inputs so the
+    preview starts from the file's own look (e.g. Arial 54 @1080 = 5.0%,
+    MarginV 120 @1080 = 11.1%) instead of generic /settings defaults."""
+    playres_y = 288.0  # libass default when PlayResY is absent
+    styles: list[dict[str, str]] = []
+    in_styles = False
+    field_idx: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        low = stripped.lower()
+        if low.startswith("["):
+            in_styles = low.startswith("[v4+ styles]") or low.startswith("[v4 styles]")
+            continue
+        if low.startswith("playresy:"):
+            try:
+                playres_y = float(stripped.split(":", 1)[1].strip()) or playres_y
+            except ValueError:
+                pass
+            continue
+        if not in_styles:
+            continue
+        if low.startswith("format:"):
+            names = [n.strip().lower() for n in stripped.split(":", 1)[1].split(",")]
+            field_idx = {n: i for i, n in enumerate(names)}
+            continue
+        if stripped.startswith("Style:") and field_idx:
+            fields = stripped.split(":", 1)[1].split(",")
+            styles.append({k: (fields[i].strip() if i < len(fields) else "")
+                           for k, i in field_idx.items()})
+    if not styles or playres_y <= 0:
+        return None
+    style = next((st for st in styles if st.get("name", "").lower() == "default"), styles[0])
+    try:
+        font_pct = float(style.get("fontsize", "") or 0) / playres_y * 100.0
+        margin_pct = float(style.get("marginv", "") or 0) / playres_y * 100.0
+    except ValueError:
+        return None
+    if font_pct <= 0:
+        return None
+    return (min(12.0, max(2.0, font_pct)), min(45.0, max(0.0, margin_pct)))
+
+
 def prepare_ass(sub_path: Path, workdir: Path, plan: EncodePlan,
                 font_pct: float, margin_pct: float, default_font: str) -> Path:
     """Return path to a styled .ass ready to burn, applying the user's

@@ -158,6 +158,18 @@ async def main():
     assert "/" not in bad and ":" not in bad and "*" not in bad, bad
     print("filename sanitizer OK")
 
+    # ---- ASS authored defaults -> preview slider initials (user's Sigma header)
+    authored = media.ass_style_defaults(ASS.replace("Arial", "Arial"))
+    assert authored is not None
+    # ASS test style: fontsize 48 @ PlayResY 720 (patched ASS has PlayRes from plan;
+    # raw ASS here has no PlayResY -> libass default 288) -> clamped to slider range
+    assert authored[0] == 12.0, authored
+    sigma = ASS.replace("Style: Default,Arial,48,", "Style: Sigma,Arial,54,").replace(
+        "[Script Info]", "[Script Info]\nPlayResX: 1920\nPlayResY: 1080")
+    got = media.ass_style_defaults(sigma)
+    assert got is not None and abs(got[0] - 5.0) < 0.01 and abs(got[1] - 20/1080*100) < 0.01, got
+    print("ass authored defaults OK")
+
     # ---- preview copy: MKV (browser-unfriendly) gets remuxed to MP4 fast
     mkv = tmp / "in.mkv"
     subprocess.run([exe, "-y", "-v", "error", "-i", str(vid), "-c", "copy", str(mkv)], check=True)

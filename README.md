@@ -18,7 +18,7 @@ fast, bypassing the 50 MB official Bot API limit.
    Telegram with live progress bars: 📥 download → 🔥 hardsub → 📤 upload.
 
 The preview only loads a **10-second clip** (from the first subtitle if the first cue
-starts after 10s), remuxed/transcoded to a browser-ready MP4 — so it loads fast even
+starts after 10s; for ASS files the sliders start at the ASS style's own size/position), remuxed/transcoded to a browser-ready MP4 — so it loads fast even
 for MKV/HEVC files. The actual burn always uses your original full file. Encode
 progress uses ffmpeg `-progress` blocks (live % that actually moves). Output videos are
 sent with a real thumbnail, correct duration/resolution metadata, and your `/name` filename.

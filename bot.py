@@ -257,13 +257,24 @@ async def job_flow(job: Job) -> None:
         if clip_start > 0:
             shifted = job.workdir / "preview_shifted.vtt"
             vtt_path = await asyncio.to_thread(media.shift_vtt, vtt_path, shifted, clip_start)
+    # For ASS inputs, start the sliders at the file's own style values
+    # (SRT has no reliable authored size, so /settings defaults apply there).
+    prev_font, prev_margin = user_settings["font_pct"], user_settings["margin_pct"]
+    if job.sub_path.suffix.lower() in (".ass", ".ssa"):
+        try:
+            ass_text = job.sub_path.read_text(encoding="utf-8", errors="ignore")
+            authored = media.ass_style_defaults(ass_text)
+            if authored:
+                prev_font, prev_margin = authored
+        except Exception:
+            pass
     clip_note = (f"preview clip from {fmt_dur(clip_start)} (10s)" if clip_start > 0
                  else "preview: first 10s")
     info_text = (f"{job.info.resolution_str} · {fmt_size(job.info.size_bytes)} · {fmt_dur(job.info.duration)}\n"
                  f"→ output {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {job.plan.note}\n"
                  f"🎞 {clip_note} — subtitle position/size below apply to the full video")
     token, sess = preview.register(uid, preview_video, vtt_path, info_text,
-                                   user_settings["font_pct"], user_settings["margin_pct"],
+                                   prev_font, prev_margin,
                                    user_settings.get("out_name", "output"))
     link = f"{cfg.preview_base}/preview/{token}"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎬 Open preview — adjust subtitle", url=link)]])
