@@ -13,7 +13,7 @@ DEFAULTS = {
     "preset": "veryfast",     # ultrafast | superfast | faster | veryfast
     "font_pct": 5.0,          # default subtitle size, % of video height
     "margin_pct": 6.0,        # default distance from bottom, % of video height
-    "font": "DejaVu Sans",    # used for SRT/VTT (ASS keeps its own font)
+    "font": "Liberation Sans",  # used for SRT/VTT (ASS keeps its own font; bundled in fonts/)
     "out_name": "output",     # output filename WITHOUT extension (.mp4 added automatically)
 }
 

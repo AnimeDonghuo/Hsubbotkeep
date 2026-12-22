@@ -23,6 +23,28 @@ FONTS_DIR = REPO_ROOT / "fonts"
 
 COPY_AUDIO_CODECS = {"aac", "mp3", "opus", "flac", "vorbis", "ac3", "eac3", "pcm_s16le", "pcm_s24le"}
 
+# Font families we actually bundle in fonts/ (libass scans that dir). When an
+# ASS names a common proprietary font, map it to the bundled metric look-alike
+# instead of letting fontconfig fall back to an arbitrary default (which is
+# why outputs previously came out in "the bot's own font").
+FONT_ALIASES = {
+    "arial": "Liberation Sans",
+    "helvetica": "Liberation Sans",
+    "arial unicode ms": "Liberation Sans",
+    "times new roman": "Liberation Serif",
+    "times": "Liberation Serif",
+    "courier new": "Liberation Mono",
+    "courier": "Liberation Mono",
+    "calibri": "Liberation Sans",
+    "cambria": "Liberation Serif",
+    "verdana": "DejaVu Sans",
+    "tahoma": "DejaVu Sans",
+    "trebuchet ms": "DejaVu Sans",
+    "comic sans ms": "DejaVu Sans",
+    "georgia": "DejaVu Serif",
+    "garamond": "DejaVu Serif",
+}
+
 
 # ---------------------------------------------------------------- ffmpeg resolve
 _cached_ffmpeg: str | None = None
@@ -302,6 +324,8 @@ def patch_ass(text: str, out_w: int, out_h: int, font_px: int, margin_px: int,
             fontname = fields[field_idx["fontname"]] if "fontname" in field_idx else ""
             if force_font or not fontname.strip() or fontname.strip().lower() == "default":
                 setf("fontname", default_font)
+            elif fontname.strip().lower() in FONT_ALIASES:
+                setf("fontname", FONT_ALIASES[fontname.strip().lower()])
             setf("fontsize", str(font_px))
             setf("alignment", "2")          # bottom-center; MarginV = distance from bottom
             setf("marginv", str(margin_px))
@@ -363,31 +387,114 @@ def needs_preview_copy(src: Path, info: VideoInfo) -> bool:
     return True
 
 
-def make_preview_copy(src: Path, info: VideoInfo, workdir: Path, threads: int = 2) -> Path:
-    """Return a browser-playable MP4 for the preview page.
+def preview_needs_work(src: Path, info: VideoInfo, start: float = 0.0,
+                       duration: float = 10.0) -> bool:
+    """True if a trimmed/prepared preview file must be generated."""
+    if start > 0.01:
+        return True
+    if info.duration and info.duration > duration + 0.5:
+        return True
+    return needs_preview_copy(src, info)
 
-    Fast path: remux without re-encoding when the video is already H.264.
-    Slow path: quick ultrafast transcode capped at 720p (only then).
-    Returns the original file unchanged when it is already browser-ready.
+
+_VTT_TS_RE = r"\d{1,2}:\d{2}(?::\d{2})?\.\d{3}"
+
+
+def _vtt_ts(s: str) -> float:
+    """Parse WebVTT timestamp: HH:MM:SS.mmm or MM:SS.mmm (ffmpeg emits both)."""
+    try:
+        parts = s.strip().split(":")
+        if len(parts) == 3:
+            h, m, sec = parts
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+        if len(parts) == 2:
+            m, sec = parts
+            return int(m) * 60 + float(sec)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _fmt_vtt(t: float) -> str:
+    t = max(0.0, t)
+    ms = int(round(t * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    sec, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{sec:02d}.{ms:03d}"
+
+
+def first_cue_start(vtt_path: Path) -> float | None:
+    try:
+        for line in Path(vtt_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "-->" in line:
+                times = re.findall(_VTT_TS_RE, line)
+                if times:
+                    return _vtt_ts(times[0])
+    except Exception:
+        pass
+    return None
+
+
+def shift_vtt(src: Path, dst: Path, offset: float) -> Path:
+    """Rewrite VTT timestamps shifted by -offset (for a preview clip that
+    starts mid-video), dropping cues that end before the clip."""
+    text = Path(src).read_text(encoding="utf-8", errors="ignore")
+    out = []
+    for block in text.strip().split("\n\n"):
+        lines = block.splitlines()
+        ai = next((i for i, l in enumerate(lines) if "-->" in l), None)
+        if ai is None:
+            out.append(block)
+            continue
+        times = re.findall(_VTT_TS_RE, lines[ai])
+        if len(times) < 2:
+            out.append(block)
+            continue
+        start_t, end_t = _vtt_ts(times[0]), _vtt_ts(times[1])
+        if end_t <= offset:
+            continue
+        settings = lines[ai].split(times[1], 1)[1] if times[1] in lines[ai] else ""
+        lines[ai] = f"{_fmt_vtt(start_t - offset)} --> {_fmt_vtt(end_t - offset)}{settings}"
+        out.append("\n".join(lines))
+    Path(dst).write_text("\n\n".join(out) + "\n", encoding="utf-8")
+    return Path(dst)
+
+
+def make_preview_copy(src: Path, info: VideoInfo, workdir: Path, threads: int = 1,
+                      start: float = 0.0, duration: float = 10.0) -> Path:
+    """Return a short browser-playable preview clip (default: first 10s).
+
+    Browsers often fail on long/full files (MKV/HEVC/AC3, huge bitrate
+    through the host proxy), so the preview always uses a tiny clip:
+      * window = [start, start+duration], default start=0, duration=10s
+      * H.264 sources are remuxed (no re-encode, near-instant)
+      * anything else gets a quick ultrafast transcode of just the window
+    Returns the original file only when it is already short + browser-ready
+    and the clip would start at 0 anyway.
     """
     src = Path(src)
-    if not needs_preview_copy(src, info):
+    if not preview_needs_work(src, info, start, duration):
         return src
     exe = resolve_ffmpeg()
     dest = Path(workdir) / "preview.mp4"
     v = (info.video_codec or "").lower()
     a = (info.audio_codec or "").lower()
+    if info.duration and start + duration > info.duration:
+        duration = max(0.5, info.duration - start)
 
     def _run(cmd) -> bool:
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
             return r.returncode == 0 and dest.exists() and dest.stat().st_size > 0
         except Exception:
             return False
 
-    # Fast remux: keep H.264 video as-is; copy AAC/MP3 audio, else re-encode audio.
+    seek = ["-ss", f"{start:.3f}"] if start > 0.01 else []
+
+    # Fast remux of just the window: keep H.264 video as-is.
     if v == "h264":
-        cmd = [exe, "-y", "-v", "error", "-i", str(src)]
+        cmd = [exe, "-y", "-v", "error"] + seek + ["-i", str(src), "-t", f"{duration:.3f}"]
         if a in ("aac", "mp3"):
             cmd += ["-c", "copy"]
         elif not a:
@@ -399,10 +506,10 @@ def make_preview_copy(src: Path, info: VideoInfo, workdir: Path, threads: int = 
             return dest
         dest.unlink(missing_ok=True)
 
-    # Transcode (HEVC etc.): ultrafast, capped 720p, crf 30 — preview only.
+    # Transcode just the window (HEVC etc.): ultrafast, capped 720p.
     th = min(720, info.height)
     tw = max(2, int(round(info.width * th / max(1, info.height) / 2) * 2)) if th < info.height else info.width - (info.width % 2)
-    cmd = [exe, "-y", "-v", "error", "-i", str(src),
+    cmd = [exe, "-y", "-v", "error"] + seek + ["-i", str(src), "-t", f"{duration:.3f}",
            "-vf", f"scale={tw}:{th}:flags=lanczos",
            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
            "-pix_fmt", "yuv420p", "-threads", str(max(1, threads))]
@@ -445,9 +552,13 @@ async def burn(video_path: Path, ass_path: Path, out_path: Path,
                title: str | None = None) -> Path:
     """Hardsub: scale (if planned) + burn ASS + libx264 encode.
 
-    on_progress(pct_float_0_100) is awaited/called as encoding advances.
+    Progress comes from ffmpeg's `-progress pipe:1` key=value blocks on
+    stdout (newline-terminated, reliable). The old stderr `time=` parsing
+    deadlocked on \r-terminated status lines — status sat at 0% for a
+    whole encode. stderr is drained separately and kept for error reports.
     Runs with cwd=workdir and relative filenames so filter escaping is trivial.
     """
+    import collections
     exe = resolve_ffmpeg()
     workdir = video_path.resolve().parent
     vin = video_path.resolve().name
@@ -461,7 +572,7 @@ async def burn(video_path: Path, ass_path: Path, out_path: Path,
     filters.append(f"subtitles={ain}:fontsdir={fontsdir}")
     vf = ",".join(filters)
 
-    cmd = [exe, "-y", "-v", "info", "-i", vin,
+    cmd = [exe, "-y", "-v", "error", "-progress", "pipe:1", "-i", vin,
            "-vf", vf,
            "-c:v", "libx264", "-preset", plan.preset, "-crf", str(plan.crf),
            "-pix_fmt", "yuv420p", "-threads", str(max(1, threads))]
@@ -479,18 +590,37 @@ async def burn(video_path: Path, ass_path: Path, out_path: Path,
 
     proc = await asyncio.create_subprocess_exec(
         *cmd, cwd=str(workdir),
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    try:
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    err_tail: collections.deque = collections.deque(maxlen=40)
+
+    async def drain_stderr() -> None:
         assert proc.stderr is not None
+        async for raw in proc.stderr:
+            err_tail.append(raw.decode(errors="ignore").strip())
+
+    drainer = asyncio.create_task(drain_stderr())
+    try:
+        assert proc.stdout is not None
         while True:
-            done = await asyncio.wait_for(proc.stderr.readline(), timeout=timeout_sec)
-            if not done:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout_sec)
+            if not line:
                 break
-            m = re.search(rb"time=(\d+:\d+:\d+\.\d+)", done)
-            if m and on_progress and info.duration > 0:
-                pct = min(100.0, _parse_time(m.group(1).decode()) / info.duration * 100.0)
+            text = line.decode(errors="ignore").strip()
+            if text.startswith("out_time_ms=") and on_progress and info.duration > 0:
+                try:
+                    sec = int(text.split("=", 1)[1]) / 1_000_000
+                except ValueError:
+                    continue
+                pct = min(100.0, sec / info.duration * 100.0)
                 try:
                     res = on_progress(pct)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+            elif text == "progress=end" and on_progress:
+                try:
+                    res = on_progress(100.0)
                     if asyncio.iscoroutine(res):
                         await res
                 except Exception:
@@ -502,8 +632,11 @@ async def burn(video_path: Path, ass_path: Path, out_path: Path,
     except asyncio.CancelledError:
         proc.kill()
         raise
+    finally:
+        drainer.cancel()
 
     out_full = workdir / oout
     if proc.returncode != 0 or not out_full.exists() or out_full.stat().st_size == 0:
-        raise RuntimeError(f"ffmpeg encode failed (exit {proc.returncode}). Check logs / subtitle file.")
+        detail = " ".join(err_tail)[-300:] if err_tail else "no ffmpeg output"
+        raise RuntimeError(f"ffmpeg encode failed (exit {proc.returncode}): {detail}")
     return out_full

@@ -33,7 +33,7 @@ SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts", ".flv", ".mpg", ".mpeg"}
 PRESETS = ["ultrafast", "superfast", "faster", "veryfast"]
 QUALITIES = ["auto", "high", "fast"]
-FONTS = ["DejaVu Sans", "Liberation Sans", "Arial", "sans-serif"]
+FONTS = ["Liberation Sans", "Montserrat", "Poppins", "Roboto", "DejaVu Sans", "sans-serif"]
 
 cfg = None          # set in main()
 app: Client = None  # set in main()
@@ -237,22 +237,31 @@ async def job_flow(job: Job) -> None:
     spath = await app.download_media(job.sub_msg, file_name=str(job.sub_path))
     job.sub_path = Path(spath)
 
-    # ---- 4. preview page
+    # ---- 4. preview page (10-second clip only, so it always loads fast)
     vtt_path = job.workdir / "preview.vtt"
     await asyncio.to_thread(media.convert_to_vtt, job.sub_path, vtt_path)
-    # Browsers can't play MKV/HEVC/AC3 etc. — prepare a browser-ready copy
-    # (fast remux for H.264, quick transcode otherwise) so the preview loads.
+    first_cue = await asyncio.to_thread(media.first_cue_start, vtt_path)
+    clip_start = 0.0
+    if first_cue is not None and first_cue > 10.0 and job.info.duration > first_cue + 5:
+        clip_start = first_cue   # clip around the first subtitle so you can actually see it
     preview_video = job.video_path
-    if media.needs_preview_copy(job.video_path, job.info):
-        await prog.show("⏳ Your video format can't play in a browser — preparing a preview copy…", force=True)
-        ticker = asyncio.create_task(elapsed_ticker(prog, "⏳ Preparing preview copy"))
+    if media.preview_needs_work(job.video_path, job.info, clip_start):
+        await prog.show("⏳ Preparing a 10-second preview clip…", force=True)
+        ticker = asyncio.create_task(elapsed_ticker(prog, "⏳ Preparing preview clip"))
         try:
             preview_video = await asyncio.to_thread(
-                media.make_preview_copy, job.video_path, job.info, job.workdir, 2)
+                media.make_preview_copy, job.video_path, job.info, job.workdir,
+                cfg.ffmpeg_threads, clip_start, 10.0)
         finally:
             ticker.cancel()
+        if clip_start > 0:
+            shifted = job.workdir / "preview_shifted.vtt"
+            vtt_path = await asyncio.to_thread(media.shift_vtt, vtt_path, shifted, clip_start)
+    clip_note = (f"preview clip from {fmt_dur(clip_start)} (10s)" if clip_start > 0
+                 else "preview: first 10s")
     info_text = (f"{job.info.resolution_str} · {fmt_size(job.info.size_bytes)} · {fmt_dur(job.info.duration)}\n"
-                 f"→ output {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {job.plan.note}")
+                 f"→ output {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {job.plan.note}\n"
+                 f"🎞 {clip_note} — subtitle position/size below apply to the full video")
     token, sess = preview.register(uid, preview_video, vtt_path, info_text,
                                    user_settings["font_pct"], user_settings["margin_pct"],
                                    user_settings.get("out_name", "output"))

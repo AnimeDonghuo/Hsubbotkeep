@@ -117,7 +117,11 @@ async def main():
     styled = media.prepare_ass(ass_path, tmp, plan, font_pct, margin_pct, "DejaVu Sans")
     text = styled.read_text()
     print("patched style line:", [l for l in text.splitlines() if l.startswith("Style:")])
-    assert "Arial" in text                       # ASS font preserved
+    assert "Liberation Sans" in text          # Arial -> bundled metric-compatible Liberation Sans
+    mont_line = [l for l in media.patch_ass(ASS.replace(",Arial,", ",Montserrat,"),
+                 plan.width, plan.height, 20, 20, "DejaVu Sans", False).splitlines()
+                 if l.startswith("Style:")][0]
+    assert "Montserrat" in mont_line, mont_line  # bundled family kept as-is
     assert f"PlayResX: {plan.width}" in text and f"PlayResY: {plan.height}" in text
     style_line = [l for l in text.splitlines() if l.startswith("Style:")][0]
     fields = style_line.split(": ", 1)[1].split(",")
@@ -134,6 +138,8 @@ async def main():
     assert out.exists() and out.stat().st_size > 10_000
     out_info = media.probe(out)
     print("burned output:", out_info, "| progress events:", len(seen))
+    assert len(seen) >= 3, f"progress barely updated: {seen}"   # -progress pipe regression test
+    assert seen[-1] >= 99, seen
     assert (out_info.width, out_info.height) == (plan.width, plan.height)
 
     # pixels must actually differ where the subtitle was burned (frame 1s)
@@ -163,6 +169,26 @@ async def main():
     prev_info = media.probe(prev)
     assert prev_info.video_codec == "h264" and prev_info.height == 720
     print("preview remux OK")
+
+    # ---- 10s preview window + VTT shifting + HEVC transcode window
+    assert media.first_cue_start(vtt) is not None and abs(media.first_cue_start(vtt) - 0.2) < 0.01
+    shifted = media.shift_vtt(vtt, tmp / "shifted.vtt", 1.0)
+    stext = shifted.read_text()
+    assert stext.count("-->") == 2 and "00:00:01.200" in stext and "00:00:00.000" in stext, stext
+    win = media.make_preview_copy(vid, info, tmp, threads=1, start=0.0, duration=2.0)
+    assert win != vid and win.exists()
+    assert media.probe(win).duration <= 2.6, media.probe(win)
+    hevc = tmp / "in_hevc.mkv"
+    subprocess.run([exe, "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "color=c=black:size=320x180:rate=10:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx265", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(hevc)], check=True)
+    hinfo = media.probe(hevc)
+    assert hinfo.video_codec in ("hevc", "h265"), hinfo
+    hprev = media.make_preview_copy(hevc, hinfo, tmp, threads=1)
+    assert hprev.suffix == ".mp4" and media.probe(hprev).video_codec == "h264"
+    print("preview window + shift + HEVC transcode OK")
 
     # ---- thumbnail + title metadata
     thumb = media.make_thumbnail(out, tmp)

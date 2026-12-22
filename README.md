@@ -17,10 +17,11 @@ fast, bypassing the 50 MB official Bot API limit.
 4. Press **✅ OK** → the link **expires instantly** and encoding starts in
    Telegram with live progress bars: 📥 download → 🔥 hardsub → 📤 upload.
 
-If your video is MKV/HEVC/AC3 (browsers can't play it), the bot first makes a quick
-browser-ready preview copy (fast remux for H.264, otherwise a fast 720p transcode) —
-the actual burn always uses your original file. Output videos are sent with a real
-thumbnail, correct duration/resolution metadata, and your `/name` filename.
+The preview only loads a **10-second clip** (from the first subtitle if the first cue
+starts after 10s), remuxed/transcoded to a browser-ready MP4 — so it loads fast even
+for MKV/HEVC files. The actual burn always uses your original full file. Encode
+progress uses ffmpeg `-progress` blocks (live % that actually moves). Output videos are
+sent with a real thumbnail, correct duration/resolution metadata, and your `/name` filename.
 
 **Auto quality:** the bot probes every video (resolution, codec, bitrate,
 duration) and picks the best output without damaging quality — never upscales,
@@ -70,8 +71,11 @@ resolves an ffmpeg **with libass** in this order — `$FFMPEG_PATH` → system
 ffmpeg → the binary bundled inside the `imageio-ffmpeg` pip wheel (this is
 the one that normally applies) → `static-ffmpeg` download. Bundled DejaVu
 fonts in `fonts/` are passed to libass via `fontsdir`, so subtitles render
-even on a bare slim image. If your ASS file names a font that isn't on the
-server, libass falls back to a default sans — the style/colours still apply.
+even on a bare slim image. Bundled families: Liberation Sans/Serif/Mono (Arial/Times/
+Courier look-alikes), Montserrat, Poppins, Roboto, Open Sans, Lato, DejaVu — each with
+Bold/Italic. Common proprietary ASS fontnames (Arial, Times New Roman, Calibri, Verdana…)
+are mapped to these bundled equivalents instead of a random fallback; any other ASS
+font keeps its name and uses the bundled face if present.
 
 ## Files
 
