@@ -83,7 +83,7 @@ async def main():
     assert "Hello subtitle world" in vtt.read_text()
 
     mgr = PreviewManager(timeout_sec=60)
-    token, sess = mgr.register(42, vid, vtt, "720p test", 5.0, 6.0)
+    token, sess = mgr.register(42, vid, vtt, "720p test", 5.0, 6.0, out_name="My Video")
     runner = await start_server(mgr, "127.0.0.1", 18099)
     try:
         from aiohttp import ClientSession
@@ -91,6 +91,7 @@ async def main():
             async with cs.get(f"http://127.0.0.1:18099/preview/{token}") as r:
                 body = await r.text()
                 assert r.status == 200 and f"/stream/{token}" in body and "font" in body
+                assert 'id="outname"' in body and 'value="My Video"' in body, "filename field missing on site"
             async with cs.get(f"http://127.0.0.1:18099/stream/{token}",
                               headers={"Range": "bytes=0-99"}) as r:
                 data = await r.read()
@@ -98,9 +99,10 @@ async def main():
             async with cs.get(f"http://127.0.0.1:18099/sub/{token}") as r:
                 assert "Hello subtitle world" in await r.text()
             async with cs.post(f"http://127.0.0.1:18099/ok/{token}",
-                               json={"font_pct": 7.5, "margin_pct": 20.0}) as r:
+                               json={"font_pct": 7.5, "margin_pct": 20.0, "out_name": "Cool Show.mp4"}) as r:
                 assert r.status == 200
             assert sess.event.is_set() and sess.result["font_pct"] == 7.5
+            assert sess.result["out_name"] == "Cool_Show", sess.result  # extension stripped on server too
             # link must be expired right after OK
             async with cs.get(f"http://127.0.0.1:18099/preview/{token}") as r:
                 assert r.status == 410, r.status

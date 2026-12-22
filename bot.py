@@ -254,14 +254,16 @@ async def job_flow(job: Job) -> None:
     info_text = (f"{job.info.resolution_str} · {fmt_size(job.info.size_bytes)} · {fmt_dur(job.info.duration)}\n"
                  f"→ output {job.plan.width}x{job.plan.height} · CRF {job.plan.crf} · {job.plan.note}")
     token, sess = preview.register(uid, preview_video, vtt_path, info_text,
-                                   user_settings["font_pct"], user_settings["margin_pct"])
+                                   user_settings["font_pct"], user_settings["margin_pct"],
+                                   user_settings.get("out_name", "output"))
     link = f"{cfg.preview_base}/preview/{token}"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎬 Open preview — adjust subtitle", url=link)]])
     await app.send_message(
         chat,
         f"🔗 <b>Preview:</b> {link}\n\n"
         "Play the video, use the <b>position</b> and <b>font-size</b> sliders so the subtitle "
-        "doesn't cover anything important, then press <b>✅ OK</b>. "
+        "doesn't cover anything important, set the <b>output filename</b> if you want, "
+        "then press <b>✅ OK</b>. "
         "The link expires the moment you press OK (or after "
         f"{cfg.preview_timeout_sec // 60} min).",
         reply_markup=kb)
@@ -276,13 +278,18 @@ async def job_flow(job: Job) -> None:
         return
     font_pct = float(sess.result.get("font_pct", user_settings["font_pct"]))
     margin_pct = float(sess.result.get("margin_pct", user_settings["margin_pct"]))
+    preview_out_name = (sess.result.get("out_name") or "").strip()
 
     # ---- 5. hardsub
     await prog.show("🔥 Hardsubbing — this is the slow part, one job at a time…\n" + bar(0), force=True)
     ass_path = await asyncio.to_thread(
         media.prepare_ass, job.sub_path, job.workdir, job.plan,
         font_pct, margin_pct, user_settings["font"])
-    out_name = store.sanitize_out_name(user_settings.get("out_name", "output"))[0]
+    if preview_out_name:
+        out_name = store.sanitize_out_name(preview_out_name)[0]
+        store.set_setting(uid, "out_name", out_name)   # remember as new default
+    else:
+        out_name = store.sanitize_out_name(user_settings.get("out_name", "output"))[0]
     out_path = job.workdir / f"{out_name}.mp4"
     enc_prog = Progress(chat, st.id, "🔥 Hardsubbing")
 
@@ -306,7 +313,7 @@ async def job_flow(job: Job) -> None:
 
     await prog.show("📤 Uploading result…\n" + bar(0), force=True)
     up_prog = Progress(chat, st.id, "📤 Uploading")
-    caption = (f"✅ Done! Hardsubbed with your preview settings "
+    caption = (f"✅ Done! <b>{out_name}.mp4</b> — hardsubbed with your preview settings "
                f"(size {font_pct:.2f}%, position {margin_pct:.1f}% from bottom).\n"
                f"🎞 {out_w}x{out_h} · CRF {job.plan.crf} · {fmt_size(out_size)} · ⏱ {fmt_dur(out_duration)}\n"
                f"⏱ Took {fmt_dur(time.monotonic() - started)}")

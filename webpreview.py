@@ -30,6 +30,7 @@ class PreviewSession:
     info_text: str
     font_pct: float
     margin_pct: float
+    out_name: str = "output"
     created: float = field(default_factory=time.time)
     event: asyncio.Event = field(default_factory=asyncio.Event)
     result: dict | None = None      # {"font_pct":..,"margin_pct":..} or {"cancelled":True}
@@ -41,10 +42,11 @@ class PreviewManager:
         self.sessions: dict[str, PreviewSession] = {}
 
     def register(self, user_id: int, video_path: Path, vtt_path: Path,
-                 info_text: str, font_pct: float, margin_pct: float) -> tuple[str, PreviewSession]:
+                 info_text: str, font_pct: float, margin_pct: float,
+                 out_name: str = "output") -> tuple[str, PreviewSession]:
         token = secrets.token_urlsafe(24)
         s = PreviewSession(token, user_id, Path(video_path), Path(vtt_path),
-                           info_text, font_pct, margin_pct)
+                           info_text, font_pct, margin_pct, out_name)
         self.sessions[token] = s
         asyncio.create_task(self._expire(token))
         return token, s
@@ -101,6 +103,9 @@ PAGE = r"""<!DOCTYPE html>
   #cancel{background:#3a3a3a;color:#ddd}
   button:disabled{opacity:.5;cursor:default}
   .hint{color:#888;font-size:12px;text-align:center;margin-top:8px}
+  .row input[type=text]{flex:1;background:#111;color:#eee;border:1px solid #444;border-radius:8px;
+        padding:9px 10px;font-size:15px;min-width:0}
+  #outPreview{color:#8fd0ff;font-size:13px;white-space:nowrap}
   #verr{display:none;background:#3a2408;color:#ffd9a0;border:1px solid #7a5410;border-radius:8px;
         padding:10px;margin-top:10px;font-size:13px;text-align:center}
   .dl{display:block;text-align:center;margin-top:10px;color:#8fd0ff;font-size:13px}
@@ -122,6 +127,10 @@ PAGE = r"""<!DOCTYPE html>
     <div class="row"><label>🔠 Font size</label>
       <input type="range" id="font" min="2" max="12" step="0.25" value="__FONT__">
       <span class="val" id="fontVal"></span></div>
+    <div class="row"><label>📁 Output filename</label>
+      <input type="text" id="outname" value="__OUTNAME__" maxlength="80" autocomplete="off">
+      <span id="outPreview"></span></div>
+    <div class="hint" style="text-align:left;margin-top:-4px">Extension isn't needed — <b>.mp4</b> is added automatically.</div>
     <div class="btns">
       <button id="cancel">✖ Cancel</button>
       <button id="ok">✅ OK — Burn subtitles</button>
@@ -177,8 +186,17 @@ async function done(path, payload){
   document.body.innerHTML = '<div style="text-align:center;padding:60px 20px;font-family:system-ui;color:#eee;background:#111;min-height:100vh">'
     + '<h2>✅ Done — link expired</h2><p>Go back to Telegram, the bot is on it now.</p></div>';
 }
+const outEl = document.getElementById('outname');
+function cleanName(v){
+  let n = (v||'').trim().replace(/\.(mp4|mkv|mov|webm|avi|m4v|ts|flv|mpg|mpeg)$/i,'');
+  n = n.replace(/[<>:"/\\|?*\u0000-\u001f]/g,'_').replace(/\s+/g,'_').replace(/^[._\- ]+|[._\- ]+$/g,'');
+  return (n.slice(0,60) || 'output');
+}
+function updOut(){ document.getElementById('outPreview').textContent = '→ ' + cleanName(outEl.value) + '.mp4'; }
+outEl.addEventListener('input', updOut); updOut();
 document.getElementById('ok').onclick = ()=>done('ok', {
-  font_pct: parseFloat(fontEl.value), margin_pct: parseFloat(marginEl.value)});
+  font_pct: parseFloat(fontEl.value), margin_pct: parseFloat(marginEl.value),
+  out_name: outEl.value});
 document.getElementById('cancel').onclick = ()=>done('cancel', {});
 </script></body></html>"""
 
@@ -197,7 +215,8 @@ def create_app(manager: PreviewManager) -> web.Application:
         page = (PAGE.replace("__TOKEN__", s.token)
                     .replace("__INFO__", html.escape(s.info_text))
                     .replace("__FONT__", str(s.font_pct))
-                    .replace("__MARGIN__", str(s.margin_pct)))
+                    .replace("__MARGIN__", str(s.margin_pct))
+                    .replace("__OUTNAME__", html.escape(s.out_name, quote=True)))
         return web.Response(text=page, content_type="text/html")
 
     async def stream(req: web.Request) -> web.StreamResponse:
@@ -215,15 +234,20 @@ def create_app(manager: PreviewManager) -> web.Application:
 
     async def ok(req: web.Request) -> web.Response:
         token = req.match_info["token"]
+        out_name = ""
         try:
             data = await req.json()
             font_pct = float(data.get("font_pct", 5.0))
             margin_pct = float(data.get("margin_pct", 6.0))
+            out_name = str(data.get("out_name", "") or "")
         except Exception:
             font_pct, margin_pct = 5.0, 6.0
         font_pct = min(12.0, max(2.0, font_pct))
         margin_pct = min(45.0, max(0.0, margin_pct))
-        if not manager.finish(token, {"font_pct": font_pct, "margin_pct": margin_pct}):
+        from store import sanitize_out_name
+        out_name = sanitize_out_name(out_name)[0] if out_name.strip() else ""
+        if not manager.finish(token, {"font_pct": font_pct, "margin_pct": margin_pct,
+                                       "out_name": out_name}):
             return web.json_response({"ok": False, "error": "expired"}, status=410)
         return web.json_response({"ok": True})
 

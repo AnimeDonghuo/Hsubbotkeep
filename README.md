@@ -38,7 +38,7 @@ when it's their turn.
 |---|---|
 | `/start`, `/help` | Instructions |
 | `/settings` (alias `/setting`) | Per-user quality (auto/high/fast), encoder preset, default font size, default position, SRT font — saved across restarts |
-| `/name <text>` | Set output filename (extension not needed — `.mp4` added automatically; `/name default` resets) |
+| `/name <text>` | Set output filename — same field also exists on the preview site (extension not needed, `.mp4` added automatically; `/name default` resets) |
 | `/status` (alias `/queue`) | Your queue position / bot status |
 | `/cancel` | Cancel your job or queue spot |
 | `/ping` | Liveness + ffmpeg check |
